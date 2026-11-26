@@ -215,10 +215,7 @@ fn test_invalid_regex_warning_during_highlighting() {
     .unwrap();
 
     let output = ck_command()
-        .args([
-            "[invalid",
-            temp_dir.path().to_str().unwrap(),
-        ])
+        .args(["[invalid", temp_dir.path().to_str().unwrap()])
         .output()
         .expect("Failed to run ck");
 
@@ -458,6 +455,7 @@ fn test_hidden_flag_regex_search() {
         .output()
         .expect("Failed to run ck search");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stdout.contains("visible.txt"),
         "visible file should always match; stdout: {stdout}"
@@ -470,6 +468,10 @@ fn test_hidden_flag_regex_search() {
         !stdout.contains("inside.txt"),
         "file in hidden dir should NOT match without --hidden; stdout: {stdout}"
     );
+    assert!(
+        stderr.contains("Warning: 2 matches in 2 hidden files skipped (use --hidden to include)"),
+        "stderr should warn about skipped hidden matches; stderr: {stderr}"
+    );
 
     let output = ck_command()
         .args(["--hidden", "needle", "."])
@@ -477,6 +479,7 @@ fn test_hidden_flag_regex_search() {
         .output()
         .expect("Failed to run ck --hidden search");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stdout.contains("visible.txt"),
         "visible file should still match with --hidden; stdout: {stdout}"
@@ -489,4 +492,94 @@ fn test_hidden_flag_regex_search() {
         stdout.contains("inside.txt"),
         "file in hidden dir SHOULD match with --hidden; stdout: {stdout}"
     );
+    assert!(
+        !stderr.contains("Warning:"),
+        "stderr should NOT warn when --hidden is passed; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn test_hidden_skip_warning_when_only_hidden_matches() {
+    let temp_dir = setup_hidden_workspace();
+
+    // Pattern exists ONLY in .hidden-file.txt and .hidden-dir/inside.txt ("hidden")
+    let output = ck_command()
+        .args(["hidden", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck search");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.trim().is_empty(), "expected empty stdout: {stdout}");
+    assert!(
+        stderr.contains("No matches found"),
+        "expected No matches found on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Warning: 2 matches in 2 hidden files skipped (use --hidden to include)"),
+        "expected hidden skip warning on stderr: {stderr}"
+    );
+
+    // Quiet mode suppresses warning
+    let quiet_output = ck_command()
+        .args(["-q", "hidden", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck -q search");
+    assert_eq!(quiet_output.status.code(), Some(1));
+    assert!(
+        quiet_output.stderr.is_empty(),
+        "expected empty stderr with -q, got: {}",
+        String::from_utf8_lossy(&quiet_output.stderr)
+    );
+
+    // Nonexistent pattern does NOT emit false-positive hidden warning
+    let absent_output = ck_command()
+        .args(["completely_absent_pattern", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck absent search");
+    assert_eq!(absent_output.status.code(), Some(1));
+    let absent_stderr = String::from_utf8_lossy(&absent_output.stderr);
+    assert!(absent_stderr.contains("No matches found"));
+    assert!(
+        !absent_stderr.contains("Warning:"),
+        "should not warn when hidden files have zero matches: {absent_stderr}"
+    );
+
+    // JSONL keeps stdout clean while emitting warning on stderr
+    let jsonl_output = ck_command()
+        .args(["--jsonl", "hidden", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --jsonl search");
+    assert_eq!(jsonl_output.status.code(), Some(1));
+    assert!(jsonl_output.stdout.is_empty());
+    let jsonl_stderr = String::from_utf8_lossy(&jsonl_output.stderr);
+    assert!(
+        jsonl_stderr
+            .contains("Warning: 2 matches in 2 hidden files skipped (use --hidden to include)"),
+        "expected hidden warning on stderr in --jsonl mode: {jsonl_stderr}"
+    );
+}
+
+#[test]
+fn test_nested_hidden_glob_search_root_and_warning() {
+    let temp_dir = TempDir::new().unwrap();
+    let hidden_dir = temp_dir.path().join(".hidden_dir");
+    let nested_dir = hidden_dir.join(".nested_hidden");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::write(hidden_dir.join("foo.ts"), "export const needle = 1;\n").unwrap();
+    fs::write(nested_dir.join("bar.ts"), "export const needle = 2;\n").unwrap();
+
+    let output = ck_command()
+        .args(["--hidden", "needle", "*.ts"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --hidden glob");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("foo.ts"), "expected foo.ts in {stdout}");
+    assert!(stdout.contains("bar.ts"), "expected bar.ts in {stdout}");
 }

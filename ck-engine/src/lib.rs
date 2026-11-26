@@ -1,5 +1,7 @@
 use anyhow::Result;
-use ck_core::{CkError, IncludePattern, SearchOptions, SearchResult, Span};
+use ck_core::{
+    CkError, HiddenSkipSummary, IncludePattern, SearchOptions, SearchOutcome, SearchResult, Span,
+};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
@@ -8,6 +10,10 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub fn regex_search(options: &SearchOptions) -> Result<Vec<SearchResult>> {
+    Ok(regex_search_with_outcome(options)?.results)
+}
+
+pub fn regex_search_with_outcome(options: &SearchOptions) -> Result<SearchOutcome> {
     let pattern = if options.fixed_string {
         regex::escape(&options.query)
     } else if options.whole_word {
@@ -22,22 +28,64 @@ pub fn regex_search(options: &SearchOptions) -> Result<Vec<SearchResult>> {
         .map_err(CkError::Regex)?;
 
     let should_recurse = options.path.is_dir() || options.recursive;
-    let files = if should_recurse {
+    let (files, skipped_hidden_files, probe_truncated) = if should_recurse {
         let file_options = ck_core::FileCollectionOptions {
             respect_gitignore: options.respect_gitignore,
             use_ckignore: options.use_ckignore,
             exclude_patterns: options.exclude_patterns.clone(),
             show_hidden: options.hidden,
         };
-        let collected = ck_index::collect_files(&options.path, &file_options)?;
-        filter_files_by_include(collected, &options.include_patterns)
+        let collected = ck_index::collect_files_detailed(&options.path, &file_options)?;
+        let files = filter_files_by_include(collected.files, &options.include_patterns);
+        let mut skipped_hidden =
+            filter_files_by_include(collected.skipped_hidden_files, &options.include_patterns);
+
+        let explicit_files_only = !options.include_patterns.is_empty()
+            && options.include_patterns.iter().all(|p| !p.is_dir);
+
+        if explicit_files_only && collected.hidden_probe_truncated && !options.hidden {
+            let root_canon = canonicalize_for_matching(&options.path);
+            let exclude_globset = build_globset(&options.exclude_patterns);
+            for inc in &options.include_patterns {
+                let rel = inc.path.strip_prefix(&root_canon).unwrap_or(&inc.path);
+                let is_hidden = rel.components().any(|c| match c {
+                    std::path::Component::Normal(n) => n.to_string_lossy().starts_with('.'),
+                    _ => false,
+                });
+                if is_hidden
+                    && inc.path.is_file()
+                    && !should_exclude_path(&inc.path, &exclude_globset)
+                    && ck_index::is_text_file(&inc.path)
+                    && !files
+                        .iter()
+                        .any(|p| canonicalize_for_matching(p) == inc.path)
+                    && !skipped_hidden
+                        .iter()
+                        .any(|p| canonicalize_for_matching(p) == inc.path)
+                {
+                    skipped_hidden.push(inc.path.clone());
+                }
+            }
+        }
+
+        let truncated = if explicit_files_only {
+            false
+        } else {
+            collected.hidden_probe_truncated
+        };
+
+        (files, skipped_hidden, truncated)
     } else {
         let mut exclude_patterns = options.exclude_patterns.clone();
         if !(options.respect_gitignore && ck_core::has_gitignore(&options.path)) {
             exclude_patterns.extend(ck_core::get_gitignore_fallback_patterns());
         }
         let collected = collect_files(&options.path, should_recurse, &exclude_patterns)?;
-        filter_files_by_include(collected, &options.include_patterns)
+        (
+            filter_files_by_include(collected, &options.include_patterns),
+            Vec::new(),
+            false,
+        )
     };
 
     let results: Vec<Vec<SearchResult>> = files
@@ -71,7 +119,35 @@ pub fn regex_search(options: &SearchOptions) -> Result<Vec<SearchResult>> {
         all_results.truncate(top_k);
     }
 
-    Ok(all_results)
+    let hidden_skipped = if options.hidden || (skipped_hidden_files.is_empty() && !probe_truncated)
+    {
+        HiddenSkipSummary::default()
+    } else {
+        let hidden_counts: Vec<usize> = skipped_hidden_files
+            .par_iter()
+            .filter_map(
+                |file_path| match search_file_streaming(&regex, file_path, options) {
+                    Ok(matches) if !matches.is_empty() => Some(matches.len()),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::debug!("Error searching hidden {:?}: {}", file_path, e);
+                        None
+                    }
+                },
+            )
+            .collect();
+
+        HiddenSkipSummary {
+            skipped_matching_files: hidden_counts.len(),
+            skipped_matches: hidden_counts.iter().sum(),
+            probe_truncated,
+        }
+    };
+
+    Ok(SearchOutcome {
+        results: all_results,
+        hidden_skipped,
+    })
 }
 
 fn search_file(
@@ -571,5 +647,43 @@ mod tests {
         assert!(results[0].preview.contains("line 2"));
         assert!(results[0].preview.contains("target line"));
         assert!(results[0].preview.contains("line 4"));
+    }
+
+    #[test]
+    fn test_hidden_skip_summary_reported_when_hidden_false() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("visible.txt"), "needle once").unwrap();
+        fs::write(temp_dir.path().join(".hidden.txt"), "needle a\nneedle b").unwrap();
+        let hidden_dir = temp_dir.path().join(".hidden_dir");
+        fs::create_dir(&hidden_dir).unwrap();
+        fs::write(hidden_dir.join("inside.txt"), "needle c").unwrap();
+
+        let without_hidden = SearchOptions {
+            query: "needle".to_string(),
+            path: temp_dir.path().to_path_buf(),
+            hidden: false,
+            ..Default::default()
+        };
+        let outcome = regex_search_with_outcome(&without_hidden).unwrap();
+        assert_eq!(outcome.results.len(), 1);
+        assert_eq!(outcome.hidden_skipped.skipped_matching_files, 2);
+        assert_eq!(outcome.hidden_skipped.skipped_matches, 3);
+        assert!(!outcome.hidden_skipped.probe_truncated);
+
+        let with_hidden = SearchOptions {
+            hidden: true,
+            ..without_hidden.clone()
+        };
+        let outcome_with_hidden = regex_search_with_outcome(&with_hidden).unwrap();
+        assert_eq!(outcome_with_hidden.results.len(), 4);
+        assert!(!outcome_with_hidden.hidden_skipped.should_warn());
+
+        let no_hidden_match = SearchOptions {
+            query: "absent_everywhere".to_string(),
+            ..without_hidden
+        };
+        let outcome_absent = regex_search_with_outcome(&no_hidden_match).unwrap();
+        assert!(outcome_absent.results.is_empty());
+        assert!(!outcome_absent.hidden_skipped.should_warn());
     }
 }

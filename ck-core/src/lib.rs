@@ -250,6 +250,53 @@ impl JsonlSearchResult {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenSkipSummary {
+    pub skipped_matching_files: usize,
+    pub skipped_matches: usize,
+    pub probe_truncated: bool,
+}
+
+impl HiddenSkipSummary {
+    pub fn should_warn(&self) -> bool {
+        self.skipped_matches > 0 || self.probe_truncated
+    }
+
+    pub fn warning_message(&self) -> Option<String> {
+        if self.skipped_matches > 0 {
+            let prefix = if self.probe_truncated {
+                "at least "
+            } else {
+                ""
+            };
+            let match_word = if self.skipped_matches == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            let file_word = if self.skipped_matching_files == 1 {
+                "hidden file"
+            } else {
+                "hidden files"
+            };
+            Some(format!(
+                "Warning: {prefix}{} {match_word} in {} {file_word} skipped (use --hidden to include)",
+                self.skipped_matches, self.skipped_matching_files
+            ))
+        } else if self.probe_truncated {
+            Some("Warning: hidden files/directories skipped (use --hidden to include)".to_string())
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    pub results: Vec<SearchResult>,
+    pub hidden_skipped: HiddenSkipSummary,
+}
+
 #[derive(Debug, Clone)]
 pub struct IncludePattern {
     pub path: PathBuf,
@@ -454,9 +501,7 @@ pub fn has_gitignore(path: &Path) -> bool {
         return true;
     }
 
-    let git_root = resolved
-        .ancestors()
-        .find(|dir| dir.join(".git").exists());
+    let git_root = resolved.ancestors().find(|dir| dir.join(".git").exists());
 
     if let Some(root) = git_root {
         for dir in resolved.ancestors() {
@@ -591,5 +636,53 @@ mod tests {
 
         let without_defaults = build_exclude_patterns(&excludes, false);
         assert_eq!(without_defaults, vec!["custom_dir".to_string()]);
+    }
+
+    #[test]
+    fn test_hidden_skip_warning_message() {
+        let none = HiddenSkipSummary::default();
+        assert!(!none.should_warn());
+        assert_eq!(none.warning_message(), None);
+
+        let single = HiddenSkipSummary {
+            skipped_matching_files: 1,
+            skipped_matches: 1,
+            probe_truncated: false,
+        };
+        assert!(single.should_warn());
+        assert_eq!(
+            single.warning_message().as_deref(),
+            Some("Warning: 1 match in 1 hidden file skipped (use --hidden to include)")
+        );
+
+        let plural = HiddenSkipSummary {
+            skipped_matching_files: 2,
+            skipped_matches: 5,
+            probe_truncated: false,
+        };
+        assert_eq!(
+            plural.warning_message().as_deref(),
+            Some("Warning: 5 matches in 2 hidden files skipped (use --hidden to include)")
+        );
+
+        let truncated_with_matches = HiddenSkipSummary {
+            skipped_matching_files: 1,
+            skipped_matches: 3,
+            probe_truncated: true,
+        };
+        assert_eq!(
+            truncated_with_matches.warning_message().as_deref(),
+            Some("Warning: at least 3 matches in 1 hidden file skipped (use --hidden to include)")
+        );
+
+        let truncated_only = HiddenSkipSummary {
+            skipped_matching_files: 0,
+            skipped_matches: 0,
+            probe_truncated: true,
+        };
+        assert_eq!(
+            truncated_only.warning_message().as_deref(),
+            Some("Warning: hidden files/directories skipped (use --hidden to include)")
+        );
     }
 }

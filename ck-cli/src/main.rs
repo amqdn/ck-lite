@@ -186,24 +186,17 @@ fn find_search_root(includes: &[ck_core::IncludePattern]) -> PathBuf {
     };
 
     for pattern in includes.iter().skip(1) {
-        let mut candidate = if pattern.is_dir {
+        let candidate = if pattern.is_dir {
             pattern.path.clone()
         } else {
             pattern.path.parent().unwrap_or(&pattern.path).to_path_buf()
         };
 
-        if !candidate.starts_with(&root) {
-            while let Some(parent) = candidate.parent() {
-                if parent.starts_with(&root) {
-                    candidate = parent.to_path_buf();
-                    break;
-                }
-                candidate = parent.to_path_buf();
+        while !candidate.starts_with(&root) {
+            match root.parent() {
+                Some(parent) => root = parent.to_path_buf(),
+                None => break,
             }
-        }
-
-        if root.starts_with(&candidate) {
-            root = candidate;
         }
     }
 
@@ -264,6 +257,14 @@ fn reset_sigpipe() {
 
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
+
+fn emit_hidden_warning(cli: &Cli, summary: &ck_core::HiddenSkipSummary) {
+    if !cli.quiet
+        && let Some(msg) = summary.warning_message()
+    {
+        eprintln!("{msg}");
+    }
+}
 
 fn main() -> Result<()> {
     reset_sigpipe();
@@ -338,7 +339,8 @@ fn main() -> Result<()> {
     options.include_patterns = include_patterns;
     options.path = search_root;
 
-    let results = ck_engine::regex_search(&options)?;
+    let outcome = ck_engine::regex_search_with_outcome(&options)?;
+    let results = outcome.results;
 
     if cli.count {
         if options.show_filenames {
@@ -353,6 +355,7 @@ fn main() -> Result<()> {
         } else {
             println!("{}", results.len());
         }
+        emit_hidden_warning(&cli, &outcome.hidden_skipped);
         if results.is_empty() {
             std::process::exit(1);
         }
@@ -366,6 +369,7 @@ fn main() -> Result<()> {
                 println!("{}", r.file.display());
             }
         }
+        emit_hidden_warning(&cli, &outcome.hidden_skipped);
         if results.is_empty() {
             std::process::exit(1);
         }
@@ -395,6 +399,7 @@ fn main() -> Result<()> {
                 println!("{}", target.display());
             }
         }
+        emit_hidden_warning(&cli, &outcome.hidden_skipped);
         if !had_unmatched {
             std::process::exit(1);
         }
@@ -455,8 +460,10 @@ fn main() -> Result<()> {
         if !cli.quiet && !options.json_output && !options.jsonl_output {
             eprintln!("No matches found");
         }
+        emit_hidden_warning(&cli, &outcome.hidden_skipped);
         std::process::exit(1);
     }
 
+    emit_hidden_warning(&cli, &outcome.hidden_skipped);
     Ok(())
 }

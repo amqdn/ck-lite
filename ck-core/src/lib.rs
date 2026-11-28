@@ -250,6 +250,39 @@ impl JsonlSearchResult {
     }
 }
 
+fn format_skip_warning(
+    skipped_matches: usize,
+    skipped_matching_files: usize,
+    probe_truncated: bool,
+    singular_noun: &str,
+    plural_noun: &str,
+    truncated_noun: &str,
+    flag: &str,
+) -> Option<String> {
+    if skipped_matches > 0 {
+        let prefix = if probe_truncated { "at least " } else { "" };
+        let match_word = if skipped_matches == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        let file_word = if skipped_matching_files == 1 {
+            singular_noun
+        } else {
+            plural_noun
+        };
+        Some(format!(
+            "Warning: {prefix}{skipped_matches} {match_word} in {skipped_matching_files} {file_word} skipped (use {flag} to include)"
+        ))
+    } else if probe_truncated {
+        Some(format!(
+            "Warning: {truncated_noun} skipped (use {flag} to include)"
+        ))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HiddenSkipSummary {
     pub skipped_matching_files: usize,
@@ -263,31 +296,40 @@ impl HiddenSkipSummary {
     }
 
     pub fn warning_message(&self) -> Option<String> {
-        if self.skipped_matches > 0 {
-            let prefix = if self.probe_truncated {
-                "at least "
-            } else {
-                ""
-            };
-            let match_word = if self.skipped_matches == 1 {
-                "match"
-            } else {
-                "matches"
-            };
-            let file_word = if self.skipped_matching_files == 1 {
-                "hidden file"
-            } else {
-                "hidden files"
-            };
-            Some(format!(
-                "Warning: {prefix}{} {match_word} in {} {file_word} skipped (use --hidden to include)",
-                self.skipped_matches, self.skipped_matching_files
-            ))
-        } else if self.probe_truncated {
-            Some("Warning: hidden files/directories skipped (use --hidden to include)".to_string())
-        } else {
-            None
-        }
+        format_skip_warning(
+            self.skipped_matches,
+            self.skipped_matching_files,
+            self.probe_truncated,
+            "hidden file",
+            "hidden files",
+            "hidden files/directories",
+            "--hidden",
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultExcludeSkipSummary {
+    pub skipped_matching_files: usize,
+    pub skipped_matches: usize,
+    pub probe_truncated: bool,
+}
+
+impl DefaultExcludeSkipSummary {
+    pub fn should_warn(&self) -> bool {
+        self.skipped_matches > 0 || self.probe_truncated
+    }
+
+    pub fn warning_message(&self) -> Option<String> {
+        format_skip_warning(
+            self.skipped_matches,
+            self.skipped_matching_files,
+            self.probe_truncated,
+            "default-excluded file",
+            "default-excluded files",
+            "default-excluded files/directories",
+            "--no-default-excludes",
+        )
     }
 }
 
@@ -295,6 +337,7 @@ impl HiddenSkipSummary {
 pub struct SearchOutcome {
     pub results: Vec<SearchResult>,
     pub hidden_skipped: HiddenSkipSummary,
+    pub default_excludes_skipped: DefaultExcludeSkipSummary,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +351,7 @@ pub struct FileCollectionOptions {
     pub respect_gitignore: bool,
     pub use_ckignore: bool,
     pub exclude_patterns: Vec<String>,
+    pub use_default_excludes: bool,
     pub show_hidden: bool,
 }
 
@@ -317,6 +361,7 @@ impl Default for FileCollectionOptions {
             respect_gitignore: true,
             use_ckignore: true,
             exclude_patterns: Vec::new(),
+            use_default_excludes: false,
             show_hidden: false,
         }
     }
@@ -328,6 +373,7 @@ impl From<&SearchOptions> for FileCollectionOptions {
             respect_gitignore: opts.respect_gitignore,
             use_ckignore: opts.use_ckignore,
             exclude_patterns: opts.exclude_patterns.clone(),
+            use_default_excludes: opts.use_default_excludes,
             show_hidden: opts.hidden,
         }
     }
@@ -356,6 +402,7 @@ pub struct SearchOptions {
     pub include_patterns: Vec<IncludePattern>,
     pub respect_gitignore: bool,
     pub use_ckignore: bool,
+    pub use_default_excludes: bool,
     pub hidden: bool,
 }
 
@@ -379,10 +426,11 @@ impl Default for SearchOptions {
             show_filenames: false,
             files_with_matches: false,
             files_without_matches: false,
-            exclude_patterns: get_default_exclude_patterns(),
+            exclude_patterns: Vec::new(),
             include_patterns: Vec::new(),
             respect_gitignore: true,
             use_ckignore: true,
+            use_default_excludes: true,
             hidden: false,
         }
     }
@@ -683,6 +731,62 @@ mod tests {
         assert_eq!(
             truncated_only.warning_message().as_deref(),
             Some("Warning: hidden files/directories skipped (use --hidden to include)")
+        );
+    }
+
+    #[test]
+    fn test_default_exclude_skip_warning_message() {
+        let none = DefaultExcludeSkipSummary::default();
+        assert!(!none.should_warn());
+        assert_eq!(none.warning_message(), None);
+
+        let single = DefaultExcludeSkipSummary {
+            skipped_matching_files: 1,
+            skipped_matches: 1,
+            probe_truncated: false,
+        };
+        assert!(single.should_warn());
+        assert_eq!(
+            single.warning_message().as_deref(),
+            Some(
+                "Warning: 1 match in 1 default-excluded file skipped (use --no-default-excludes to include)"
+            )
+        );
+
+        let plural = DefaultExcludeSkipSummary {
+            skipped_matching_files: 2,
+            skipped_matches: 5,
+            probe_truncated: false,
+        };
+        assert_eq!(
+            plural.warning_message().as_deref(),
+            Some(
+                "Warning: 5 matches in 2 default-excluded files skipped (use --no-default-excludes to include)"
+            )
+        );
+
+        let truncated_with_matches = DefaultExcludeSkipSummary {
+            skipped_matching_files: 1,
+            skipped_matches: 3,
+            probe_truncated: true,
+        };
+        assert_eq!(
+            truncated_with_matches.warning_message().as_deref(),
+            Some(
+                "Warning: at least 3 matches in 1 default-excluded file skipped (use --no-default-excludes to include)"
+            )
+        );
+
+        let truncated_only = DefaultExcludeSkipSummary {
+            skipped_matching_files: 0,
+            skipped_matches: 0,
+            probe_truncated: true,
+        };
+        assert_eq!(
+            truncated_only.warning_message().as_deref(),
+            Some(
+                "Warning: default-excluded files/directories skipped (use --no-default-excludes to include)"
+            )
         );
     }
 }

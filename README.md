@@ -47,6 +47,9 @@ ck --jsonl "pattern" .
 # Include hidden files
 ck --hidden "pattern" .
 
+# Include default-excluded files (*.json, *.sql, *.lock, vendor, etc.)
+ck --no-default-excludes "pattern" .
+
 # Bypass ignore files
 ck --no-ignore "pattern" .
 ```

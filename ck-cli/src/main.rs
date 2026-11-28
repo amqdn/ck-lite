@@ -120,7 +120,7 @@ struct Cli {
 
     #[arg(
         long = "no-default-excludes",
-        help = "Disable default directory exclusions (like .git, node_modules, etc.)"
+        help = "Disable default file and directory exclusions (like *.json, *.sql, *.lock, vendor)"
     )]
     no_default_excludes: bool,
 
@@ -212,8 +212,6 @@ fn build_options(cli: &Cli) -> SearchOptions {
     let before_context = cli.before_context.unwrap_or(context);
     let after_context = cli.after_context.unwrap_or(context);
 
-    let exclude_patterns = ck_core::build_exclude_patterns(&cli.exclude, !cli.no_default_excludes);
-
     SearchOptions {
         query: cli.pattern.clone().unwrap_or_default(),
         path: PathBuf::from("."),
@@ -232,10 +230,11 @@ fn build_options(cli: &Cli) -> SearchOptions {
         show_filenames: false,
         files_with_matches: cli.files_with_matches,
         files_without_matches: cli.files_without_matches,
-        exclude_patterns,
+        exclude_patterns: cli.exclude.clone(),
         include_patterns: Vec::new(),
         respect_gitignore: !cli.no_ignore,
         use_ckignore: !cli.no_ckignore,
+        use_default_excludes: !cli.no_default_excludes,
         hidden: cli.hidden,
     }
 }
@@ -258,10 +257,14 @@ fn reset_sigpipe() {
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
 
-fn emit_hidden_warning(cli: &Cli, summary: &ck_core::HiddenSkipSummary) {
-    if !cli.quiet
-        && let Some(msg) = summary.warning_message()
-    {
+fn emit_skip_warnings(cli: &Cli, outcome: &ck_core::SearchOutcome) {
+    if cli.quiet {
+        return;
+    }
+    if let Some(msg) = outcome.hidden_skipped.warning_message() {
+        eprintln!("{msg}");
+    }
+    if let Some(msg) = outcome.default_excludes_skipped.warning_message() {
         eprintln!("{msg}");
     }
 }
@@ -288,18 +291,34 @@ fn main() -> Result<()> {
         }
     };
 
-    let temp_options = build_options(&cli);
+    let active_glob_excludes =
+        ck_core::build_exclude_patterns(&cli.exclude, !cli.no_default_excludes);
 
-    let expanded_targets = if cli.files.is_empty() {
-        vec![PathBuf::from(".")]
+    let (expanded_targets, all_targets) = if cli.files.is_empty() {
+        let dot = vec![PathBuf::from(".")];
+        (dot.clone(), dot)
     } else {
-        expand_glob_patterns(&cli.files, &temp_options.exclude_patterns)?
+        let visible = expand_glob_patterns(&cli.files, &active_glob_excludes)?;
+        let all = if cli.no_default_excludes {
+            visible.clone()
+        } else {
+            let mut probe_glob_excludes = cli.exclude.clone();
+            probe_glob_excludes.extend([".git".to_string(), ".svn".to_string(), ".hg".to_string()]);
+            expand_glob_patterns(&cli.files, &probe_glob_excludes)?
+        };
+        (visible, all)
+    };
+
+    let visible_includes = if cli.files.is_empty() {
+        Vec::new()
+    } else {
+        build_include_patterns(&expanded_targets)
     };
 
     let include_patterns = if cli.files.is_empty() {
         Vec::new()
     } else {
-        build_include_patterns(&expanded_targets)
+        build_include_patterns(&all_targets)
     };
 
     let mut search_root = if include_patterns.is_empty() {
@@ -308,8 +327,8 @@ fn main() -> Result<()> {
         find_search_root(&include_patterns)
     };
 
-    if expanded_targets.len() == 1 && !expanded_targets[0].exists() {
-        search_root = expanded_targets[0].clone();
+    if all_targets.len() == 1 && !all_targets[0].exists() {
+        search_root = all_targets[0].clone();
     }
 
     let include_patterns = if include_patterns.len() > 1 {
@@ -321,10 +340,20 @@ fn main() -> Result<()> {
         include_patterns
     };
 
-    let mut show_filenames = if include_patterns.is_empty() {
+    let visible_includes = if visible_includes.len() > 1 {
+        let visible_root = find_search_root(&visible_includes);
+        visible_includes
+            .into_iter()
+            .filter(|pattern| !(pattern.is_dir && pattern.path == visible_root))
+            .collect()
+    } else {
+        visible_includes
+    };
+
+    let mut show_filenames = if visible_includes.is_empty() {
         expanded_targets.len() > 1 || expanded_targets.iter().any(|p| p.is_dir())
     } else {
-        include_patterns.len() > 1 || include_patterns.iter().any(|p| p.is_dir)
+        visible_includes.len() > 1 || visible_includes.iter().any(|p| p.is_dir)
     };
 
     if cli.no_filenames {
@@ -340,13 +369,13 @@ fn main() -> Result<()> {
     options.path = search_root;
 
     let outcome = ck_engine::regex_search_with_outcome(&options)?;
-    let results = outcome.results;
+    let results = &outcome.results;
 
     if cli.count {
         if options.show_filenames {
             let mut file_counts: std::collections::BTreeMap<PathBuf, usize> =
                 std::collections::BTreeMap::new();
-            for r in &results {
+            for r in results {
                 *file_counts.entry(r.file.clone()).or_insert(0) += 1;
             }
             for (file, count) in file_counts {
@@ -355,7 +384,7 @@ fn main() -> Result<()> {
         } else {
             println!("{}", results.len());
         }
-        emit_hidden_warning(&cli, &outcome.hidden_skipped);
+        emit_skip_warnings(&cli, &outcome);
         if results.is_empty() {
             std::process::exit(1);
         }
@@ -364,12 +393,12 @@ fn main() -> Result<()> {
 
     if cli.files_with_matches {
         let mut printed_files = std::collections::HashSet::new();
-        for r in &results {
+        for r in results {
             if printed_files.insert(r.file.clone()) {
                 println!("{}", r.file.display());
             }
         }
-        emit_hidden_warning(&cli, &outcome.hidden_skipped);
+        emit_skip_warnings(&cli, &outcome);
         if results.is_empty() {
             std::process::exit(1);
         }
@@ -381,9 +410,13 @@ fn main() -> Result<()> {
             .iter()
             .map(|p| canonicalize_for_comparison(&p.file))
             .collect();
+        let all_had_existing = all_targets.iter().any(|p| p.exists());
 
         let mut had_unmatched = false;
         for target in &expanded_targets {
+            if !target.exists() && all_had_existing {
+                continue;
+            }
             let canonical_target = canonicalize_for_comparison(target);
             let target_is_dir = target.is_dir();
             let has_match = matched_canon.iter().any(|matched| {
@@ -399,7 +432,7 @@ fn main() -> Result<()> {
                 println!("{}", target.display());
             }
         }
-        emit_hidden_warning(&cli, &outcome.hidden_skipped);
+        emit_skip_warnings(&cli, &outcome);
         if !had_unmatched {
             std::process::exit(1);
         }
@@ -407,7 +440,7 @@ fn main() -> Result<()> {
     }
 
     if options.jsonl_output {
-        for result in &results {
+        for result in results {
             let jsonl_result =
                 ck_core::JsonlSearchResult::from_search_result(result, !options.no_snippet);
             println!("{}", serde_json::to_string(&jsonl_result)?);
@@ -432,7 +465,7 @@ fn main() -> Result<()> {
             .collect();
         println!("{}", serde_json::to_string_pretty(&json_results)?);
     } else {
-        for result in &results {
+        for result in results {
             let highlighted = highlight_regex_matches(&result.preview, &pattern, &options);
 
             if options.line_numbers && options.show_filenames {
@@ -460,10 +493,10 @@ fn main() -> Result<()> {
         if !cli.quiet && !options.json_output && !options.jsonl_output {
             eprintln!("No matches found");
         }
-        emit_hidden_warning(&cli, &outcome.hidden_skipped);
+        emit_skip_warnings(&cli, &outcome);
         std::process::exit(1);
     }
 
-    emit_hidden_warning(&cli, &outcome.hidden_skipped);
+    emit_skip_warnings(&cli, &outcome);
     Ok(())
 }

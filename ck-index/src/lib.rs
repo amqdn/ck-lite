@@ -6,13 +6,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const MAX_HIDDEN_PROBE_ENTRIES: usize = 2_000;
+const MAX_PROBE_ENTRIES: usize = 2_000;
+const VCS_METADATA_DIRS: [&str; 3] = [".git", ".svn", ".hg"];
 
 #[derive(Debug, Clone, Default)]
 pub struct CollectedFiles {
     pub files: Vec<PathBuf>,
     pub skipped_hidden_files: Vec<PathBuf>,
     pub hidden_probe_truncated: bool,
+    pub skipped_default_excluded_files: Vec<PathBuf>,
+    pub default_exclude_probe_truncated: bool,
 }
 
 fn build_overrides(
@@ -73,6 +76,30 @@ fn is_hidden_relative_to(entry_path: &Path, root: &Path) -> bool {
     })
 }
 
+fn is_default_excluded_relative_to(
+    entry_path: &Path,
+    is_dir: bool,
+    root: &Path,
+    default_overrides: &ignore::overrides::Override,
+) -> bool {
+    if default_overrides.matched(entry_path, is_dir).is_ignore() {
+        return true;
+    }
+
+    let mut current = entry_path.parent();
+    while let Some(dir) = current {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if default_overrides.matched(dir, true).is_ignore() {
+            return true;
+        }
+        current = dir.parent();
+    }
+
+    false
+}
+
 #[cfg(windows)]
 fn has_windows_hidden_attr(entry: &ignore::DirEntry) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -90,17 +117,24 @@ fn has_windows_hidden_attr(_entry: &ignore::DirEntry) -> bool {
 fn configure_walker(
     path: &Path,
     options: &ck_core::FileCollectionOptions,
+    include_default_excludes: bool,
     ignore_hidden: bool,
+    exclude_vcs_metadata: bool,
 ) -> Result<WalkBuilder> {
     let gitignore_active = options.respect_gitignore && ck_core::has_gitignore(path);
 
-    let overrides = if gitignore_active {
-        build_overrides(path, &options.exclude_patterns)?
-    } else {
-        let mut all_patterns = ck_core::get_gitignore_fallback_patterns();
-        all_patterns.extend(options.exclude_patterns.iter().cloned());
-        build_overrides(path, &all_patterns)?
-    };
+    let mut all_patterns = Vec::new();
+    if !gitignore_active {
+        all_patterns.extend(ck_core::get_gitignore_fallback_patterns());
+    }
+    all_patterns.extend(options.exclude_patterns.iter().cloned());
+    if include_default_excludes {
+        all_patterns.extend(ck_core::get_default_exclude_patterns());
+    } else if exclude_vcs_metadata {
+        all_patterns.extend(VCS_METADATA_DIRS.iter().map(|s| (*s).to_string()));
+    }
+
+    let overrides = build_overrides(path, &all_patterns)?;
 
     let mut walker_builder = WalkBuilder::new(path);
     walker_builder
@@ -126,7 +160,13 @@ pub fn collect_files(
         return Ok(vec![path.to_path_buf()]);
     }
 
-    let walker_builder = configure_walker(path, options, !options.show_hidden)?;
+    let walker_builder = configure_walker(
+        path,
+        options,
+        options.use_default_excludes,
+        !options.show_hidden,
+        false,
+    )?;
     Ok(filter_and_collect_files(walker_builder.build()))
 }
 
@@ -134,13 +174,13 @@ pub fn collect_files_detailed(
     path: &Path,
     options: &ck_core::FileCollectionOptions,
 ) -> Result<CollectedFiles> {
-    collect_files_detailed_with_limit(path, options, MAX_HIDDEN_PROBE_ENTRIES)
+    collect_files_detailed_with_limit(path, options, MAX_PROBE_ENTRIES)
 }
 
 fn collect_files_detailed_with_limit(
     path: &Path,
     options: &ck_core::FileCollectionOptions,
-    max_hidden_entries: usize,
+    max_probe_entries: usize,
 ) -> Result<CollectedFiles> {
     if path.is_file() {
         return Ok(CollectedFiles {
@@ -150,7 +190,10 @@ fn collect_files_detailed_with_limit(
     }
 
     let files = collect_files(path, options)?;
-    if options.show_hidden {
+    let probe_hidden = !options.show_hidden;
+    let probe_default_excludes = options.use_default_excludes;
+
+    if !probe_hidden && !probe_default_excludes {
         return Ok(CollectedFiles {
             files,
             ..Default::default()
@@ -159,48 +202,116 @@ fn collect_files_detailed_with_limit(
 
     let visible_set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let hidden_entries = Arc::new(AtomicUsize::new(0));
-    let probe_truncated = Arc::new(AtomicBool::new(false));
+    let hidden_truncated = Arc::new(AtomicBool::new(false));
+    let default_exclude_entries = Arc::new(AtomicUsize::new(0));
+    let default_exclude_truncated = Arc::new(AtomicBool::new(false));
+
+    let default_patterns = if probe_default_excludes {
+        ck_core::get_default_exclude_patterns()
+    } else {
+        Vec::new()
+    };
+    let default_overrides = Arc::new(build_overrides(path, &default_patterns)?);
 
     let hidden_entries_filter = Arc::clone(&hidden_entries);
-    let probe_truncated_filter = Arc::clone(&probe_truncated);
+    let hidden_truncated_filter = Arc::clone(&hidden_truncated);
+    let default_exclude_entries_filter = Arc::clone(&default_exclude_entries);
+    let default_exclude_truncated_filter = Arc::clone(&default_exclude_truncated);
+    let default_overrides_filter = Arc::clone(&default_overrides);
     let root_owned = path.to_path_buf();
 
-    let mut probe_builder = configure_walker(path, options, false)?;
+    let mut probe_builder = configure_walker(path, options, false, false, true)?;
     probe_builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
-        if is_hidden_relative_to(entry.path(), &root_owned) || has_windows_hidden_attr(entry) {
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        let hidden = probe_hidden
+            && (is_hidden_relative_to(entry.path(), &root_owned) || has_windows_hidden_attr(entry));
+        let default_excluded = probe_default_excludes
+            && is_default_excluded_relative_to(
+                entry.path(),
+                is_dir,
+                &root_owned,
+                &default_overrides_filter,
+            );
+
+        if !hidden && !default_excluded {
+            return true;
+        }
+
+        let mut keep_for_hidden = false;
+        if hidden {
             let seen = hidden_entries_filter.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen > max_hidden_entries {
-                probe_truncated_filter.store(true, Ordering::Relaxed);
-                return false;
+            if seen <= max_probe_entries {
+                keep_for_hidden = true;
+            } else {
+                hidden_truncated_filter.store(true, Ordering::Relaxed);
             }
         }
-        true
+
+        let mut keep_for_default_exclude = false;
+        if default_excluded {
+            let seen = default_exclude_entries_filter.fetch_add(1, Ordering::Relaxed) + 1;
+            if seen <= max_probe_entries {
+                keep_for_default_exclude = true;
+            } else {
+                default_exclude_truncated_filter.store(true, Ordering::Relaxed);
+            }
+        }
+
+        keep_for_hidden || keep_for_default_exclude
     });
 
     let mut skipped_hidden_files = Vec::new();
+    let mut skipped_default_excluded_files = Vec::new();
+    let mut hidden_cap_hit = false;
+    let mut default_exclude_cap_hit = false;
+
     for entry in probe_builder.build().flatten() {
         if entry.depth() == 0 {
             continue;
         }
         let entry_path = entry.path();
-        if !is_hidden_relative_to(entry_path, path) && !has_windows_hidden_attr(&entry) {
-            continue;
-        }
         if visible_set.contains(entry_path) {
             continue;
         }
-        if should_include_file(&entry) {
-            skipped_hidden_files.push(entry_path.to_path_buf());
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        let hidden = probe_hidden
+            && (is_hidden_relative_to(entry_path, path) || has_windows_hidden_attr(&entry));
+        let default_excluded = probe_default_excludes
+            && is_default_excluded_relative_to(entry_path, is_dir, path, &default_overrides);
+
+        if !hidden && !default_excluded {
+            continue;
+        }
+        if !should_include_file(&entry) {
+            continue;
+        }
+
+        if hidden {
+            if skipped_hidden_files.len() < max_probe_entries {
+                skipped_hidden_files.push(entry_path.to_path_buf());
+            } else {
+                hidden_cap_hit = true;
+            }
+        }
+        if default_excluded {
+            if skipped_default_excluded_files.len() < max_probe_entries {
+                skipped_default_excluded_files.push(entry_path.to_path_buf());
+            } else {
+                default_exclude_cap_hit = true;
+            }
         }
     }
 
     Ok(CollectedFiles {
         files,
         skipped_hidden_files,
-        hidden_probe_truncated: probe_truncated.load(Ordering::Relaxed),
+        hidden_probe_truncated: hidden_truncated.load(Ordering::Relaxed) || hidden_cap_hit,
+        skipped_default_excluded_files,
+        default_exclude_probe_truncated: default_exclude_truncated.load(Ordering::Relaxed)
+            || default_exclude_cap_hit,
     })
 }
 
@@ -358,5 +469,76 @@ mod tests {
         let detailed = collect_files_detailed_with_limit(temp_dir.path(), &options, 2).unwrap();
         assert!(detailed.hidden_probe_truncated);
         assert_eq!(detailed.files, vec![temp_dir.path().join("visible.txt")]);
+    }
+
+    #[test]
+    fn test_collect_files_detailed_tracks_skipped_default_excludes() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join(".gitignore"), "ignored.json\n").unwrap();
+
+        let visible = temp_dir.path().join("main.rs");
+        let sql_file = temp_dir.path().join("schema.sql");
+        let json_file = temp_dir.path().join("config.json");
+        let ignored_json = temp_dir.path().join("ignored.json");
+        let user_excluded = temp_dir.path().join("custom.sql");
+        let vendor_dir = temp_dir.path().join("vendor");
+        fs::create_dir(&vendor_dir).unwrap();
+        let vendor_file = vendor_dir.join("lib.go");
+        let git_dir = temp_dir.path().join(".git");
+        fs::create_dir(&git_dir).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        fs::write(&visible, "fn main() {}").unwrap();
+        fs::write(&sql_file, "SELECT 1;").unwrap();
+        fs::write(&json_file, "{\"k\": 1}").unwrap();
+        fs::write(&ignored_json, "{\"ignored\": true}").unwrap();
+        fs::write(&user_excluded, "SELECT 2;").unwrap();
+        fs::write(&vendor_file, "package vendor").unwrap();
+
+        let options = ck_core::FileCollectionOptions {
+            use_default_excludes: true,
+            exclude_patterns: vec!["custom.sql".to_string()],
+            ..Default::default()
+        };
+        let mut detailed = collect_files_detailed(temp_dir.path(), &options).unwrap();
+        detailed.skipped_default_excluded_files.sort();
+
+        assert_eq!(detailed.files, vec![visible]);
+        let mut expected_default_skipped = vec![json_file, sql_file, vendor_file];
+        expected_default_skipped.sort();
+        assert_eq!(
+            detailed.skipped_default_excluded_files,
+            expected_default_skipped
+        );
+        assert_eq!(
+            detailed.skipped_hidden_files,
+            vec![temp_dir.path().join(".gitignore")]
+        );
+        assert!(!detailed.default_exclude_probe_truncated);
+        assert!(!detailed.hidden_probe_truncated);
+    }
+
+    #[test]
+    fn test_collect_files_detailed_truncates_default_excludes_independently() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("visible.rs"), "fn main() {}").unwrap();
+        fs::write(temp_dir.path().join(".hidden.txt"), "hidden").unwrap();
+        let vendor_dir = temp_dir.path().join("vendor");
+        fs::create_dir(&vendor_dir).unwrap();
+        for i in 0..5 {
+            fs::write(vendor_dir.join(format!("f{i}.go")), "package vendor").unwrap();
+        }
+
+        let options = ck_core::FileCollectionOptions {
+            use_default_excludes: true,
+            ..Default::default()
+        };
+        let detailed = collect_files_detailed_with_limit(temp_dir.path(), &options, 2).unwrap();
+        assert!(detailed.default_exclude_probe_truncated);
+        assert!(!detailed.hidden_probe_truncated);
+        assert_eq!(
+            detailed.skipped_hidden_files,
+            vec![temp_dir.path().join(".hidden.txt")]
+        );
     }
 }

@@ -583,3 +583,201 @@ fn test_nested_hidden_glob_search_root_and_warning() {
     assert!(stdout.contains("foo.ts"), "expected foo.ts in {stdout}");
     assert!(stdout.contains("bar.ts"), "expected bar.ts in {stdout}");
 }
+
+fn setup_default_excludes_workspace() -> TempDir {
+    let temp_dir = TempDir::new().unwrap();
+    fs::write(
+        temp_dir.path().join("visible.rs"),
+        "fn needle() { /* visible */ }\n",
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.path().join("schema.sql"),
+        "CREATE TABLE needle_only_sql (id INT);\nSELECT needle FROM needle_only_sql;\n",
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.path().join("config.json"),
+        "{\"needle\": true, \"default_excluded_marker\": 1}\n",
+    )
+    .unwrap();
+    let git_dir = temp_dir.path().join(".git");
+    fs::create_dir(&git_dir).unwrap();
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/needle\n").unwrap();
+    temp_dir
+}
+
+#[test]
+fn test_default_excludes_warning_and_flag() {
+    let temp_dir = setup_default_excludes_workspace();
+
+    let output = ck_command()
+        .args(["needle", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck search");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("visible.rs"),
+        "visible file should match; stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("schema.sql") && !stdout.contains("config.json"),
+        "default-excluded files should NOT match without --no-default-excludes; stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains(
+            "Warning: 4 matches in 2 default-excluded files skipped (use --no-default-excludes to include)"
+        ),
+        "stderr should warn about skipped default-excluded matches; stderr: {stderr}"
+    );
+
+    let output = ck_command()
+        .args(["--no-default-excludes", "needle", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --no-default-excludes search");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("visible.rs"));
+    assert!(
+        stdout.contains("schema.sql"),
+        "schema.sql should match with --no-default-excludes; stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("config.json"),
+        "config.json should match with --no-default-excludes; stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains("Warning:"),
+        "stderr should NOT warn when --no-default-excludes is passed (.git must not trigger hidden warning); stderr: {stderr}"
+    );
+
+    let hidden_output = ck_command()
+        .args(["--hidden", "needle", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --hidden search");
+    let hidden_stderr = String::from_utf8_lossy(&hidden_output.stderr);
+    assert!(
+        hidden_stderr.contains(
+            "Warning: 4 matches in 2 default-excluded files skipped (use --no-default-excludes to include)"
+        ),
+        "expected only schema.sql and config.json (not .git/HEAD) in default-exclude count: {hidden_stderr}"
+    );
+}
+
+#[test]
+fn test_default_excludes_warning_when_only_excluded_matches_and_modes() {
+    let temp_dir = setup_default_excludes_workspace();
+
+    // Pattern exists ONLY in config.json
+    let output = ck_command()
+        .args(["default_excluded_marker", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck search");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.trim().is_empty(), "expected empty stdout: {stdout}");
+    assert!(stderr.contains("No matches found"));
+    assert!(
+        stderr.contains(
+            "Warning: 1 match in 1 default-excluded file skipped (use --no-default-excludes to include)"
+        ),
+        "expected singular default-exclude warning on stderr: {stderr}"
+    );
+
+    // Quiet mode suppresses warning
+    let quiet_output = ck_command()
+        .args(["-q", "default_excluded_marker", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck -q search");
+    assert_eq!(quiet_output.status.code(), Some(1));
+    assert!(quiet_output.stderr.is_empty());
+
+    // Absent pattern does not emit warning
+    let absent_output = ck_command()
+        .args(["completely_absent_pattern", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck absent search");
+    assert_eq!(absent_output.status.code(), Some(1));
+    let absent_stderr = String::from_utf8_lossy(&absent_output.stderr);
+    assert!(!absent_stderr.contains("Warning:"));
+
+    // JSONL keeps stdout clean while emitting warning on stderr
+    let jsonl_output = ck_command()
+        .args(["--jsonl", "default_excluded_marker", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --jsonl search");
+    assert_eq!(jsonl_output.status.code(), Some(1));
+    assert!(jsonl_output.stdout.is_empty());
+    let jsonl_stderr = String::from_utf8_lossy(&jsonl_output.stderr);
+    assert!(
+        jsonl_stderr.contains(
+            "Warning: 1 match in 1 default-excluded file skipped (use --no-default-excludes to include)"
+        ),
+        "expected default-exclude warning on stderr in --jsonl mode: {jsonl_stderr}"
+    );
+
+    // Explicit user --exclude does NOT emit --no-default-excludes warning
+    let user_excl_output = ck_command()
+        .args(["--exclude", "config.json", "default_excluded_marker", "."])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --exclude search");
+    let user_excl_stderr = String::from_utf8_lossy(&user_excl_output.stderr);
+    assert!(
+        !user_excl_stderr.contains("Warning:"),
+        "explicit --exclude should not suggest --no-default-excludes: {user_excl_stderr}"
+    );
+}
+
+#[test]
+fn test_default_excludes_explicit_file_and_glob_warning() {
+    let temp_dir = setup_default_excludes_workspace();
+    let migrations = temp_dir.path().join("migrations");
+    fs::create_dir(&migrations).unwrap();
+    fs::write(
+        migrations.join("001.sql"),
+        "ALTER TABLE needle ADD col INT;\n",
+    )
+    .unwrap();
+
+    // Glob matching only default-excluded files warns cleanly instead of failing with OS error
+    let glob_output = ck_command()
+        .args(["needle", "*.sql"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck glob search");
+    assert_eq!(glob_output.status.code(), Some(1));
+    let glob_stderr = String::from_utf8_lossy(&glob_output.stderr);
+    assert!(
+        glob_stderr.contains("No matches found"),
+        "expected No matches found on stderr: {glob_stderr}"
+    );
+    assert!(
+        glob_stderr.contains(
+            "Warning: 4 matches in 2 default-excluded files skipped (use --no-default-excludes to include)"
+        ),
+        "expected default-exclude warning for *.sql glob: {glob_stderr}"
+    );
+
+    // Same glob with --no-default-excludes finds both SQL files
+    let glob_included = ck_command()
+        .args(["--no-default-excludes", "needle", "*.sql"])
+        .current_dir(temp_dir.path())
+        .output()
+        .expect("Failed to run ck --no-default-excludes glob search");
+    assert!(glob_included.status.success());
+    let glob_stdout = String::from_utf8_lossy(&glob_included.stdout);
+    assert!(glob_stdout.contains("schema.sql"));
+    assert!(glob_stdout.contains("001.sql"));
+}
